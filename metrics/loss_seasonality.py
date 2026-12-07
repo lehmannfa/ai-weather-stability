@@ -1,168 +1,265 @@
 """
-Metric 2 — Loss of seasonality.
+Metric 2 — Time of loss of seasonality.
 
-Measures how long a rollout's large-scale Fourier spectrum remains within
-the climatological envelope (mean ± range over dayofyear × hour groups).
-Failure is declared when the spectrum exits the envelope for more than
-`threshold` consecutive 6-hourly steps (default 180 = 45 days).
+Decomposes the latitude-weighted MSE of the rollout against ERA5 into the
+forecast-anomaly variance, the observation-anomaly variance and their
+covariance, with anomalies taken against the ERA5 1990–2019 climatology.
+Seasonality is declared lost at the first lead time where the ratio
+var_fc / var_obs exceeds a per-variable threshold computed from shifted
+ERA5 time series.
 
-Operates on the pre-computed model and ERA5 spectra (NetCDF).
+Operates on the physical zarr rollout. Illustration: notebooks/05_seasonality_loss.ipynb.
 
 Usage
 -----
     python metrics/loss_seasonality.py \\
-        --model_name aurora \\
-        --spectra_dir data/spectra \\
-        --era5_dir    data/era5 \\
-        --output_dir  data/metrics
+        --model_name   GraphCast \\
+        --initial_time 2024-01-01 \\
+        --variables    t2m z500 \\
+        --output_dir   outputs \\
+        --save_plot
 
 Output
 ------
-    data/metrics/<model_name>/loss_seasonality.csv
+    <output_dir>/seasonality_metrics_<initial_time>.csv
 
-    Columns: variable, seasonality_days
-    NaN means seasonality was preserved for the full rollout.
+    Rows: models, columns: variables. Values are the first day at which
+    var_fc / var_obs exceeds the ERA5 threshold; NO_EXCEEDANCE_DAYS means the
+    threshold is never exceeded, NaN means the variable is not in the rollout.
+    Rows of other models already in the file are kept.
+
+    With --save_plot: plots/seasonality/seasonality_<model>_<var>_<initial_time>.png
 """
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import argparse
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import xarray as xr
 from tqdm import tqdm
 
-from utils import DEFAULT_VARIABLES, VARS_LATEX, LARGE_BANDS
+from utils import DEFAULT_VARIABLES, VARS_LATEX, COLOR_MODEL, ERA5_NAMES, rollout_path, open_era5, WB2_CLIM_PATH
+
+CLIM_PATH   = WB2_CLIM_PATH
+PLOT_DIR     = Path(__file__).resolve().parents[1] / "plots" / "seasonality"
+
+NO_EXCEEDANCE_DAYS = 730    # value written when the threshold is never exceeded (2-year rollout)
+N_STEPS            = 2928   # 6-hourly steps kept from each rollout (2 years)
+
+# Thresholds to detect loss of seasonality, computed from shifted ERA5 time series
+ERA5_THRESHOLDS = {
+    "t2m":  5.462685,
+    "u10m": 1.873122,
+    "msl":  2.527491,
+    "z500": 2.784388,
+    "t500": 2.691704,
+    "q500": 1.761883,
+    "u300": 1.893657,
+    "t100": 6.065977,
+    "q100": 6.304902,
+}
 
 
-def _build_envelope(
-    spectrum_clim: xr.Dataset,
-    spectrum_target: xr.Dataset,
-    var: str,
-    bands: list[int],
-    smoothing: int = 16,
-) -> tuple[xr.DataArray, xr.DataArray]:
+
+
+def open_climatology(variables: list[str]) -> xr.Dataset:
+    """ERA5 1990-2019 6-hourly climatology of `variables`, renamed to the short names."""
+    ds_clim = xr.open_zarr(CLIM_PATH)
+    ds_clim = ds_clim.rename({'latitude': 'lat', 'longitude': 'lon'})
+    return xr.Dataset({
+        v: ds_clim[name] if level is None else ds_clim[name].sel(level=level, drop=True)
+        for v, (name, level) in ERA5_NAMES.items() if v in variables
+    })
+
+
+def mse_decomposition(fc: xr.DataArray, obs: xr.DataArray,
+                      clim: xr.DataArray) -> xr.Dataset:
+    """Latitude-weighted decomposition of the MSE into forecast-anomaly variance,
+    observation-anomaly variance and their covariance:
+
+        MSE = <(f-c)^2> + <(o-c)^2> - 2 <(f-c)(o-c)>
+
+    where f (`fc`) is the model forecast, o (`obs`) is the ERA5 reference, c (`clim`) is the climatology 
+
+    Returns an xr.Dataset with the three terms plus their sum (the MSE).
     """
-    Compute the climatological min/max envelope aligned to the target time axis.
+    a_f = fc - clim
+    a_o = obs - clim
+    dims = ('lat', 'lon')
 
-    The climatology is smoothed with a rolling mean, then grouped by
-    (dayofyear, hour) to get a mean and range. These are looked up using the
-    dayofyear and hour of each target time step.
+    w = np.cos(np.deg2rad(fc.lat))
+    w = w / w.mean()          # normalized so that the weighted mean is a true mean
+
+    var_f = (w * a_f**2).mean(dims)
+    var_o = (w * a_o**2).mean(dims)
+    cov   = (w * a_f * a_o).mean(dims)
+
+    return xr.Dataset({'var_fc': var_f,
+                       'var_obs': var_o,
+                       'cov': cov,
+                       'mse': var_f + var_o - 2 * cov})
+
+
+def compute_mse(ds_pred: xr.Dataset, ds_era5: xr.Dataset, ds_clim: xr.Dataset,
+                variables: list[str], stride: int = 2) -> xr.Dataset:
     """
-    wn_lo = 1.0 / bands[1]
-    wn_hi = 1.0 / bands[0]
-
-    clim_smooth = spectrum_clim.rolling(time=smoothing, center=True).mean()
-    clim_mean   = clim_smooth.groupby(["time.dayofyear", "time.hour"]).mean()
-    clim_range  = (
-        clim_smooth.groupby(["time.dayofyear", "time.hour"]).max()
-        - clim_smooth.groupby(["time.dayofyear", "time.hour"]).min()
-    )
-
-    doy  = spectrum_target.time.dt.dayofyear
-    hour = spectrum_target.time.dt.hour
-
-    min_env = (
-        (clim_mean - clim_range)
-        .sel(dayofyear=doy, hour=hour, wavenumber=slice(wn_lo, wn_hi))
-        .mean(dim="wavenumber")[var]
-    )
-    max_env = (
-        (clim_mean + clim_range)
-        .sel(dayofyear=doy, hour=hour, wavenumber=slice(wn_lo, wn_hi))
-        .mean(dim="wavenumber")[var]
-    )
-    return min_env, max_env
-
-
-def duration_preserved_seasonality(
-    spectrum_pred: xr.Dataset,
-    spectrum_target: xr.Dataset,
-    var: str,
-    spectrum_clim: xr.Dataset,
-    large_bands: list[int] = LARGE_BANDS,
-    threshold: int = 4 * 45,
-) -> float | None:
+    MSE decomposition of every `stride`-th lead time of the rollout, with
+    dims (lead_time, variable).
+    `stride` is only used to reduce the computational time
     """
-    Return the number of days seasonality is preserved, or None if it holds
-    for the full rollout.
+    dt_vec = ds_pred.lead_time.values[::stride]
+    t0 = ds_pred.time.values[0]
+
+    mse_list = []
+    for dt in tqdm(dt_vec):
+        t = t0 + dt
+        ts = pd.Timestamp(t)
+
+        # Most of the time is spent loading the data here
+        fc_all = ds_pred[variables].sel(lead_time=dt).isel(time=0).drop_vars('time').load()
+        obs_all = ds_era5[variables].sel(time=t).drop_vars('time').load()
+        clim_all = ds_clim.sel(dayofyear=ts.dayofyear, hour=ts.hour).drop_vars(['dayofyear', 'hour']).load()
+
+        per_var = [mse_decomposition(fc_all[v], obs_all[v], clim_all[v]) for v in variables]
+        mse_list.append(xr.concat(per_var, dim=pd.Index(variables, name='variable')))
+
+    return xr.concat(mse_list, dim='lead_time')
+
+
+def first_exceedance_time(ds_mse: xr.Dataset, max_ratio: float,
+                          min_days: float = 15) -> float | None:
     """
-    wn_lo = 1.0 / large_bands[1]
-    wn_hi = 1.0 / large_bands[0]
+    Start `lead_time` (in days) of the first run of consecutive samples where
+    var_fc / var_obs exceeds `max_ratio` for at least `min_days` (a run still open
+    at the end of the record counts if it is that long), or None if there is none.
+    """
+    ratio = ds_mse['var_fc'] / ds_mse['var_obs']
+    above = (ratio > max_ratio).values
+    days = ds_mse.lead_time.values / np.timedelta64(1, 'D')
+    dt = days[1] - days[0] if days.size > 1 else 0.5   # one sample spacing
 
-    min_env, max_env = _build_envelope(
-        spectrum_clim, spectrum_target, var, large_bands
-    )
-
-    pred = (
-        spectrum_pred
-        .sel(wavenumber=slice(wn_lo, wn_hi))
-        .mean(dim="wavenumber")[var]
-    )
-
-    out_of_bounds = (pred > max_env) | (pred < min_env)
-    cumsum = out_of_bounds.cumsum()
-    exceeded = (cumsum > threshold).values
-    onset = int(np.argmax(exceeded))
-
-    if onset == 0 and not exceeded[0]:
-        return None  # threshold never reached
-
-    return onset / 4.0  # 6-hourly steps → days
+    start = None
+    for i, a in enumerate(above):
+        if a and start is None:
+            start = i
+        if start is not None and (not a or i == above.size - 1):
+            end = i if a else i - 1
+            if days[end] - days[start] + dt >= min_days:
+                return days[start]
+            start = None
+    return None
 
 
-def main(model_name=None, path_spectrum_pred=None, path_spectrum_target=None, 
-         path_spectrum_clim=None, output_dir=None, variables=None):
+def plot_seasonality(ds_var, var, model_name, t0, t_end, out_path):
+    """Anomaly variance ratio of one variable with its threshold and first exceedance,
+    from the first to the final date `t0` -> `t_end` of the rollout (as in the notebook)."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    color = COLOR_MODEL.get(model_name, 'k')
+    ratio = ds_var['var_fc'] / ds_var['var_obs']
+    days_exc = first_exceedance_time(ds_var, ERA5_THRESHOLDS[var])
+    if model_name == 'DLESyM':  # fields are zero before and at the initial time (e.g. msl)
+        ratio = ratio.sel(lead_time=ratio.lead_time > np.timedelta64(0, 'h'))
+
+    fig, ax = plt.subplots(figsize=(9, 3.5))
+
+    ax.plot(t0 + ratio.lead_time.values, ratio, color=color, lw=0.8, label=model_name)
+    ax.axhline(ERA5_THRESHOLDS[var], color='tab:grey', ls='--', lw=1, label='ERA5 threshold')
+
+    if days_exc is None:
+        title_suffix = 'no exceedance'
+    else:
+        t_exc = t0 + pd.Timedelta(days=days_exc)
+        ax.axvline(t_exc, color='tab:red', ls='--', lw=1,
+                   label=f'First exceedance → {np.datetime_as_string(np.datetime64(t_exc), unit="D")}')
+        title_suffix = f'first exceedance after {days_exc:.0f} days'
+
+    ylims = ax.get_ylim()
+    ax.set_ylim(max(0, ylims[0]), min(100, ylims[1]))
+    ax.set_xlim(t0, t_end)
+    ax.set_xlabel('Date')
+    ax.set_ylabel(r"$\sigma^2_{fc} / \sigma^2_{obs}$")
+    ax.set_title(f'{VARS_LATEX.get(var, var)} — {model_name} — {title_suffix}')
+    ax.grid(alpha=0.3)
+    ax.legend(fontsize=7, loc='upper left')
+    fig.tight_layout()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path)
+    plt.close(fig)
+
+
+def main(model_name=None, variables=None, initial_time=None, output_dir="outputs",
+         save_plot=False):
     if model_name is None:  # called from CLI
-        parser = argparse.ArgumentParser(
-            description="Compute loss-of-seasonality metric."
-        )
-        parser.add_argument("--model_name",  required=True)
-        parser.add_argument("--path_spectrum_pred", default="data/spectra/spectrum_aurora.nc")
-        parser.add_argument("--path_spectrum_target",    default="data/era5/spectrum_target.nc")
-        parser.add_argument("--path_spectrum_clim",    default="data/era5/spectrum_clim.nc")
-        parser.add_argument("--output_dir",  default="data/metrics")
-        parser.add_argument("--variables",   nargs="+", default=DEFAULT_VARIABLES)
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--model_name",   required=True,
+                            help="Model directory name under ROLLOUT_ROOT, e.g. GraphCast.")
+        parser.add_argument("--variables",    nargs="+", default=DEFAULT_VARIABLES)
+        parser.add_argument("--initial_time", required=True,
+                            help="Initial date of the rollout, YYYY-MM-DD.")
+        parser.add_argument("--output_dir",   default="outputs")
+        parser.add_argument("--save_plot",    action="store_true",
+                            help=f"Save one diagnostic plot per model in {PLOT_DIR}.")
         args = parser.parse_args()
+        model_name   = args.model_name
+        variables    = args.variables
+        initial_time = args.initial_time
+        output_dir   = args.output_dir
+        save_plot    = args.save_plot
+    variables = variables or DEFAULT_VARIABLES
 
-        model_name = args.model_name
-        path_spectrum_pred = args.path_spectrum_pred
-        path_spectrum_target = args.path_spectrum_target
-        path_spectrum_clim = args.path_spectrum_clim
-        output_dir = args.output_dir
-        variables = args.variables
+    pred_path = rollout_path(model_name, initial_time)
 
-    out_dir = Path(output_dir) / model_name
-    out_dir.mkdir(parents=True, exist_ok=True)
+    print(f"Opening {pred_path} …")
+    ds_pred = xr.open_zarr(pred_path, consolidated=False)
+    if model_name == 'DLESyM':  # drop the input steps (msl is zero-filled there)
+        ds_pred = ds_pred.sel(lead_time=ds_pred.lead_time >= np.timedelta64(0, 'h'))
+    ds_pred = ds_pred.isel(lead_time=slice(0, N_STEPS))
 
-    print("Loading ERA5 spectra …")
-    spectrum_target = xr.open_dataset(Path(path_spectrum_target))
-    spectrum_clim   = xr.open_dataset(Path(path_spectrum_clim))
+    out_path = Path(output_dir) / f"seasonality_metrics_{initial_time}.csv"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if out_path.exists():
+        df_season = pd.read_csv(out_path, index_col=0)
+    else:
+        df_season = pd.DataFrame(columns=DEFAULT_VARIABLES, dtype=float)
+    for var in variables:
+        if var not in df_season.columns:
+            df_season[var] = np.nan
+    df_season.loc[model_name, variables] = np.nan  # reset the variables recomputed now
 
-    print(f"Loading model spectrum for {model_name} …")
-    spectrum_pred = xr.open_dataset(Path(path_spectrum_pred))
+    for var in variables:
+        if var not in ds_pred:
+            print(f'{var}: not found in the rollout, skipping.')
+    variables_found = [v for v in variables if v in ds_pred]
 
-    rows = []
-    for var in tqdm(variables, desc="Seasonality"):
-        if var not in spectrum_pred or var not in spectrum_target or var not in spectrum_clim:
-            print(f"  {var}: missing from one of the spectrum files, skipping.")
-            rows.append({"variable": var, "seasonality_days": np.nan})
-            continue
+    if variables_found:
+        ds_era5 = open_era5()
+        ds_clim = open_climatology(variables_found)
+        ds_mse = compute_mse(ds_pred, ds_era5, ds_clim, variables_found)
 
-        days = duration_preserved_seasonality(
-            spectrum_pred, spectrum_target, var, spectrum_clim,
-            threshold=45*4,
-        )
-        n_days_total = spectrum_pred.time.size // 4
-        label = f"{int(days)}" if days is not None else f"> {n_days_total}"
-        print(f"  {VARS_LATEX.get(var, var)}: {label} days")
-        rows.append({"variable": var, "seasonality_days": days if days is not None else np.nan})
+        for var in variables_found:
+            days_exc = first_exceedance_time(ds_mse.sel(variable=var), ERA5_THRESHOLDS[var])
 
-    out_path = out_dir / "loss_seasonality.csv"
-    pd.DataFrame(rows).to_csv(out_path, index=False)
+            if days_exc is None:
+                print(f'{model_name} {VARS_LATEX.get(var, var)}: no exceedance detected')
+                df_season.loc[model_name, var] = NO_EXCEEDANCE_DAYS
+            else:
+                print(f'{model_name} {VARS_LATEX.get(var, var)}: first exceedance at day {int(days_exc)}')
+                df_season.loc[model_name, var] = int(days_exc)
+
+        if save_plot:
+            t0 = ds_pred.time.values[0]
+            t_end = t0 + ds_pred.lead_time.values[-1]
+            for var in variables_found:
+                plot_seasonality(ds_mse.sel(variable=var), var, model_name, t0, t_end,
+                                 PLOT_DIR / f"seasonality_{model_name}_{var}_{initial_time}.png")
+
+    df_season.to_csv(out_path)
     print(f"Saved → {out_path}")
 
 
