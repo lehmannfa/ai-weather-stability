@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rollout stability of AI weather models: plot viewer</title>
+<style>
+  :root {
+    --bg: #f7f7f5;
+    --panel: #ffffff;
+    --text: #1d1d1b;
+    --muted: #5f5f5a;
+    --border: #d9d9d4;
+    --accent: #1f5f8b;
+    --accent-text: #ffffff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    color: var(--text);
+    background: var(--bg);
+  }
+  header, main { max-width: 1800px; margin: 0 auto; padding: 0 24px; }
+  header { padding-top: 24px; }
+  h1 { font-size: 1.5rem; margin: 0 0 4px; }
+  .subtitle { color: var(--muted); margin: 0 0 16px; }
+  .subtitle a { color: var(--accent); }
+
+  .controls {
+    position: sticky; top: 0; z-index: 1;
+    background: var(--bg);
+    padding: 12px 0;
+    border-bottom: 1px solid var(--border);
+    display: grid; gap: 8px;
+  }
+  .control { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+  .control > .label { width: 7.5rem; flex: none; font-weight: 600; }
+  .buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+  .buttons button {
+    font: inherit; font-size: 0.9rem;
+    padding: 4px 12px;
+    border: 1px solid var(--border); border-radius: 6px;
+    background: var(--panel); color: var(--text);
+    cursor: pointer;
+  }
+  .buttons button:hover:not(:disabled) { border-color: var(--accent); }
+  .buttons button[aria-pressed="true"] {
+    background: var(--accent); border-color: var(--accent); color: var(--accent-text);
+  }
+  .buttons button:disabled { opacity: 0.35; cursor: not-allowed; }
+  .buttons button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .hint { color: var(--muted); font-size: 0.85rem; }
+
+  .panels {
+    display: grid; gap: 16px; padding: 16px 0 32px;
+    grid-template-columns: 1fr;
+  }
+  @media (min-width: 1400px) {
+    /* blow-up and seasonality (wide, short) on the left, small-scale (tall) on the right */
+    .panels { grid-template-columns: 9fr 8fr; }
+    #panel-blowup { grid-column: 1; grid-row: 1; }
+    #panel-seasonality { grid-column: 1; grid-row: 2; }
+    #panel-smallscale { grid-column: 2; grid-row: 1 / span 2; }
+  }
+  figure {
+    margin: 0; padding: 12px 16px 16px;
+    background: var(--panel);
+    border: 1px solid var(--border); border-radius: 8px;
+  }
+  figcaption h2 { font-size: 1.05rem; margin: 0; }
+  figcaption p { margin: 2px 0 8px; color: var(--muted); font-size: 0.9rem; }
+  figure img { display: block; width: 100%; height: auto; max-width: 900px; margin: 0 auto; }
+  .missing { color: var(--muted); font-style: italic; padding: 24px 0; text-align: center; }
+  footer { color: var(--muted); font-size: 0.85rem; padding-bottom: 24px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Rollout stability of AI weather models</h1>
+  <p class="subtitle">
+    Diagnostic plots of the three stability metrics, for each model, variable and initial time of the
+    2-year rollouts. Paper: <em>Can AI Weather Models Predict Beyond Two Weeks? A Quantitative Benchmark
+    and Analysis of Long Rollouts</em>. Code: <a href="https://github.com/lehmannfa/ai-weather-stability">github.com/lehmannfa/ai-weather-stability</a>.
+  </p>
+</header>
+
+<main>
+  <div class="controls" role="group" aria-label="Plot selection">
+    <div class="control"><span class="label" id="lbl-model">Model</span><div class="buttons" id="btn-model" role="group" aria-labelledby="lbl-model"></div></div>
+    <div class="control"><span class="label" id="lbl-var">Variable</span><div class="buttons" id="btn-var" role="group" aria-labelledby="lbl-var"></div></div>
+    <div class="control"><span class="label" id="lbl-init">Initial time</span><div class="buttons" id="btn-init" role="group" aria-labelledby="lbl-init"></div></div>
+    <div class="hint">Greyed-out buttons: no rollout for this combination. Keys ← / → change the initial time.</div>
+  </div>
+
+  <div class="panels">
+    <figure id="panel-blowup">
+      <figcaption>
+        <h2>Time of blow-up</h2>
+        <p>Spatial min / max of the field. Blow-up is the onset of exponential growth that leaves the ERA5 1979–2020 range.</p>
+      </figcaption>
+      <img alt="" loading="eager">
+    </figure>
+    <figure id="panel-seasonality">
+      <figcaption>
+        <h2>Loss of seasonality</h2>
+        <p>Ratio of the forecast-anomaly variance to the ERA5-anomaly variance. Seasonality is lost when it first exceeds the ERA5-based threshold.</p>
+      </figcaption>
+      <img alt="" loading="eager">
+    </figure>
+    <figure id="panel-smallscale">
+      <figcaption>
+        <h2>Small-scale exceedance</h2>
+        <p>Zonal spectral energy in large, medium and small scales. Exceedance is when the small-scale (&lt; 400 km) energy leaves the range reached by ERA5 1990–2019.</p>
+      </figcaption>
+      <img alt="" loading="eager">
+    </figure>
+  </div>
+  <footer>Rollouts of 2 years (730 days). When an event does not happen within the rollout, the plot title says so.</footer>
+</main>
+
+<script src="manifest.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  const METRICS = ["blowup", "seasonality", "smallscale"];
+  const MODEL_ORDER = ["Aurora", "SFNO", "Pangu6", "AIFS", "GraphCast", "FourCastNet", "DLESyM", "FuXi"];
+  const MODEL_LABEL = { Pangu6: "Pangu" };
+  const VAR_ORDER = ["t2m", "u10m", "msl", "z500", "t500", "q500", "u300", "t100", "q100"];
+  const VAR_LABEL = {
+    t2m: "T2m", u10m: "U10m", msl: "MSLP", z500: "Z500", t500: "T500",
+    q500: "Q500", u300: "U300", t100: "T100", q100: "Q100",
+  };
+  const VAR_TITLE = {
+    t2m: "2 m temperature", u10m: "10 m zonal wind", msl: "Mean sea-level pressure",
+    z500: "Geopotential at 500 hPa", t500: "Temperature at 500 hPa", q500: "Specific humidity at 500 hPa",
+    u300: "Zonal wind at 300 hPa", t100: "Temperature at 100 hPa", q100: "Specific humidity at 100 hPa",
+  };
+
+  // Available combinations: "model|var|init" -> list of metrics with a plot
+  const available = new Map();
+  for (const [model, v, init, metrics] of (window.PLOTS || [])) {
+    available.set(`${model}|${v}|${init}`, metrics);
+  }
+  const rows = [...available.keys()].map(k => k.split("|"));
+  const byOrder = order => (a, b) => {
+    const ia = order.indexOf(a), ib = order.indexOf(b);
+    return (ia < 0 ? order.length : ia) - (ib < 0 ? order.length : ib) || a.localeCompare(b);
+  };
+  const models = [...new Set(rows.map(r => r[0]))].sort(byOrder(MODEL_ORDER));
+  const vars = [...new Set(rows.map(r => r[1]))].sort(byOrder(VAR_ORDER));
+  const inits = [...new Set(rows.map(r => r[2]))].sort();
+
+  const has = (model, v, init) =>
+    rows.some(r => (model == null || r[0] === model) && (v == null || r[1] === v) && (init == null || r[2] === init));
+
+  // State, from the URL hash if present (e.g. #model=GraphCast&var=z500&init=2024-01-01)
+  const state = { model: models[0], var: vars[0], init: inits[inits.length - 1] };
+  const fromHash = new URLSearchParams(location.hash.slice(1));
+  for (const key of ["model", "var", "init"]) {
+    if (fromHash.get(key)) state[key] = fromHash.get(key);
+  }
+
+  function makeButtons(containerId, values, label, key) {
+    const box = document.getElementById(containerId);
+    for (const value of values) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = label(value);
+      b.dataset.value = value;
+      b.addEventListener("click", () => { state[key] = value; update(key); });
+      box.appendChild(b);
+    }
+  }
+  makeButtons("btn-model", models, m => MODEL_LABEL[m] || m, "model");
+  makeButtons("btn-var", vars, v => VAR_LABEL[v] || v, "var");
+  makeButtons("btn-init", inits, i => i, "init");
+  for (const b of document.querySelectorAll("#btn-var button")) b.title = VAR_TITLE[b.dataset.value] || "";
+
+  // Keep the selection valid: keep the model, then the variable if the model has it, then the nearest initial time
+  function fix() {
+    if (!models.includes(state.model)) state.model = models[0];
+    if (!has(state.model, state.var, null) || !vars.includes(state.var)) {
+      state.var = vars.find(v => has(state.model, v, null));
+    }
+    if (!has(state.model, state.var, state.init)) {
+      const ok = inits.filter(i => has(state.model, state.var, i));
+      // nearest available initial time
+      const target = inits.indexOf(state.init);
+      ok.sort((a, b) => Math.abs(inits.indexOf(a) - target) - Math.abs(inits.indexOf(b) - target));
+      state.init = ok[0];
+    }
+  }
+
+  function render() {
+    const set = (id, enabled, selected) => {
+      for (const b of document.querySelectorAll(`#${id} button`)) {
+        b.disabled = !enabled(b.dataset.value);
+        b.setAttribute("aria-pressed", String(b.dataset.value === selected));
+      }
+    };
+    set("btn-model", m => has(m, null, null), state.model);
+    set("btn-var", v => has(state.model, v, null), state.var);
+    set("btn-init", i => has(state.model, state.var, i), state.init);
+
+    const metrics = available.get(`${state.model}|${state.var}|${state.init}`) || [];
+    const modelLabel = MODEL_LABEL[state.model] || state.model;
+    for (const metric of METRICS) {
+      const fig = document.getElementById(`panel-${metric}`);
+      let img = fig.querySelector("img");
+      let msg = fig.querySelector(".missing");
+      if (metrics.includes(metric)) {
+        if (msg) msg.remove();
+        if (!img) { img = document.createElement("img"); fig.appendChild(img); }
+        img.src = `plots/${metric}/${metric}_${state.model}_${state.var}_${state.init}.png`;
+        img.alt = `${fig.querySelector("h2").textContent}: ${modelLabel}, ${VAR_TITLE[state.var] || state.var}, initial time ${state.init}`;
+      } else {
+        if (img) img.remove();
+        if (!msg) { msg = document.createElement("div"); msg.className = "missing"; fig.appendChild(msg); }
+        msg.textContent = "No plot for this combination.";
+      }
+    }
+    const params = new URLSearchParams({ model: state.model, var: state.var, init: state.init });
+    history.replaceState(null, "", `#${params}`);
+    document.title = `${modelLabel} · ${VAR_LABEL[state.var] || state.var} · ${state.init} | Rollout stability viewer`;
+  }
+
+  function update() { fix(); render(); }
+
+  document.addEventListener("keydown", e => {
+    if (e.altKey || e.ctrlKey || e.metaKey || !["ArrowLeft", "ArrowRight"].includes(e.key)) return;
+    const ok = inits.filter(i => has(state.model, state.var, i));
+    const k = ok.indexOf(state.init) + (e.key === "ArrowRight" ? 1 : -1);
+    if (k >= 0 && k < ok.length) { state.init = ok[k]; update("init"); e.preventDefault(); }
+  });
+
+  if (!rows.length) {
+    document.querySelector(".panels").innerHTML = '<p class="missing">No plots found: run build.py first.</p>';
+  } else {
+    update(null);
+  }
+})();
+</script>
+</body>
+</html>
